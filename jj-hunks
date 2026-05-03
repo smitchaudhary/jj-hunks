@@ -1,0 +1,396 @@
+#!/bin/sh
+set -e
+
+usage() {
+    printf '%s\n' "Usage: jj-hunks <command> [options]"
+    printf '%s\n' ""
+    printf '%s\n' "Non-interactive selective hunk splitting for jj."
+    printf '%s\n' ""
+    printf '%s\n' "Commands:"
+    printf '%s\n' "  list     List all hunks in the working change with unique IDs"
+    printf '%s\n' "  split    Split selected hunks into a new child change"
+    printf '%s\n' ""
+    printf '%s\n' "Run 'jj-hunks <command> -h' for command-specific help."
+    printf '%s\n' ""
+    printf '%s\n' "Designed for use by AI agents and scripts."
+    exit 0
+}
+
+usage_list() {
+    printf '%s\n' "Usage: jj-hunks list"
+    printf '%s\n' ""
+    printf '%s\n' "List all hunks in the working change with unique IDs."
+    printf '%s\n' ""
+    printf '%s\n' "Each hunk is shown with its ID, @@ header, and diff body."
+    printf '%s\n' "Hunk IDs use the format: file:@-old,len+new,len"
+    printf '%s\n' ""
+    printf '%s\n' "Use 'jj-hunks split <id>' to extract a hunk into a child change."
+    printf '%s\n' "  -h          Show this help message"
+    exit 0
+}
+
+usage_split() {
+    printf '%s\n' "Usage: jj-hunks split [options] <hunk-id> [<hunk-id> ...]"
+    printf '%s\n' ""
+    printf '%s\n' "Extract selected hunks into a new child change."
+    printf '%s\n' ""
+    printf '%s\n' "The current working change (@) keeps the remaining (unselected) hunks."
+    printf '%s\n' "A new child change is created containing only the selected hunks."
+    printf '%s\n' ""
+    printf '%s\n' "Hunk IDs are in the format: file:@-old,len+new,len"
+    printf '%s\n' "Use 'jj-hunks list' to see available hunk IDs."
+    printf '%s\n' ""
+    printf '%s\n' "Options:"
+    printf '%s\n' "  -m <msg>    Set the description for the new child change"
+    printf '%s\n' ""
+    printf '%s\n' "Examples:"
+    printf '%s\n' "  jj-hunks split 'hello.py:@-23,8+27,8'"
+    printf '%s\n' "  jj-hunks split -m 'add new parameter' 'hello.py:@-1,9+1,12'"
+    exit 0
+}
+
+###############################################################################
+# cmd_list - list all hunks with stable IDs
+###############################################################################
+cmd_list() {
+    diff_tmp="${TMPDIR:-/tmp}/jj-hunks-diff.$$"
+    trap 'rm -f "$diff_tmp"' 0 HUP INT TERM
+
+    if ! jj diff --git >"$diff_tmp" 2>/dev/null; then
+        printf '%s\n' "jj diff failed" >&2
+        exit 1
+    fi
+
+    awk '
+    BEGIN {
+        file = ""
+        in_hunk = 0
+        hunk_id = ""
+        hunk_header = ""
+        hunk_content = ""
+    }
+
+    /^diff --git/ {
+        if (in_hunk && hunk_content != "") {
+            print file ":" hunk_id
+            print hunk_header
+            printf "%s", hunk_content
+            print "---"
+        }
+        in_hunk = 0
+        file = ""
+        hunk_id = ""
+        hunk_content = ""
+    }
+
+    /^--- \/dev\/null/ {
+        new_file = 1
+        next
+    }
+
+    /^--- / {
+        oldfile = substr($0, 5)
+        sub(/^a\//, "", oldfile)
+        next
+    }
+
+    /^\+\+\+ / {
+        file = substr($0, 5)
+        if (file == "/dev/null") file = oldfile
+        sub(/^b\//, "", file)
+        next
+    }
+
+    /^@@ / {
+        if (in_hunk && hunk_content != "") {
+            print file ":" hunk_id
+            print hunk_header
+            printf "%s", hunk_content
+            print "---"
+        }
+        in_hunk = 1
+        hunk_header = $0
+        hunk_content = ""
+
+        # Extract @@ -old,len +new,len @@ into @-old,len+new,len
+        if (match($0, /@@ -[0-9,]+ \+[0-9,]+ @@/) == 0) {
+            next
+        }
+        raw = substr($0, RSTART + 3, RLENGTH - 6)
+        gsub(/ \+/, "+", raw)
+        hunk_id = "@" raw
+        next
+    }
+
+    in_hunk {
+        hunk_content = hunk_content $0 "\n"
+    }
+
+    END {
+        if (in_hunk && hunk_content != "") {
+            print file ":" hunk_id
+            print hunk_header
+            printf "%s", hunk_content
+            print "---"
+        }
+    }
+    ' <"$diff_tmp"
+}
+
+###############################################################################
+# cmd_split - extract selected hunks into a child change
+###############################################################################
+cmd_split() {
+    message=""
+    targets=""
+
+    # Parse options and hunk IDs
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -h)
+                usage_split
+                ;;
+            -m)
+                shift
+                message="$1"
+                shift
+                ;;
+            -*)
+                printf '%s\n' "Unknown option: $1" >&2
+                exit 1
+                ;;
+            *)
+                # Collect hunk IDs
+                targets="$targets $1"
+                shift
+                ;;
+        esac
+    done
+
+    # Trim leading space
+    targets="${targets# }"
+
+    if [ -z "$targets" ]; then
+        printf '%s\n' "Error: no hunk IDs provided" >&2
+        usage_split >&2
+        exit 1
+    fi
+
+    tmp="${TMPDIR:-/tmp}/jj-hunks.$$"
+    full_diff="${TMPDIR:-/tmp}/jj-hunks-full.$$"
+    selected_patch="${TMPDIR:-/tmp}/jj-hunks-selected.$$"
+    remaining_patch="${TMPDIR:-/tmp}/jj-hunks-remaining.$$"
+    found_ids="${TMPDIR:-/tmp}/jj-hunks-found.$$"
+    trap 'rm -f "$tmp" "$full_diff" "$selected_patch" "$remaining_patch" "$found_ids"' 0 HUP INT TERM
+
+    # Step 1: Get the full diff
+    if ! jj diff --git >"$full_diff" 2>/dev/null; then
+        printf '%s\n' "jj diff failed — are there any changes?" >&2
+        exit 1
+    fi
+
+    # Validate that the working change actually has changes
+    if [ ! -s "$full_diff" ]; then
+        printf '%s\n' "No changes in the working change." >&2
+        exit 1
+    fi
+
+    # Step 2: Parse the diff and split into selected and remaining patches
+    # Build a list of target IDs (just the @-... part) for awk matching
+    printf '%s\n' "$targets" | sed 's/.*:@/@/' | tr ' ' '\n' > "$tmp"
+
+    # Use awk to split the full diff into two patch files
+    # For each file in the diff, we track its diff header and route each hunk
+    # to either selected.patch or remaining.patch
+    awk \
+        -v targets_file="$tmp" \
+        -v selected="$selected_patch" \
+        -v remaining="$remaining_patch" \
+        -v found_file="$found_ids" \
+    '
+    BEGIN {
+        # Load target IDs into an array
+        while ((getline id < targets_file) > 0) {
+            targets[id] = 1
+        }
+        close(targets_file)
+
+        file = ""
+        in_hunk = 0
+        hunk_id = ""
+        diff_header = ""
+        hunk_content = ""
+        collecting_header = 0
+    }
+
+    /^diff --git/ {
+        # Flush previous hunk if any
+        if (in_hunk && hunk_content != "") {
+            write_hunk()
+        }
+        # Start collecting a new diff header
+        diff_header = $0 "\n"
+        collecting_header = 1
+        in_hunk = 0
+        hunk_content = ""
+        file = ""
+        next
+    }
+
+    collecting_header {
+        diff_header = diff_header $0 "\n"
+        # The +++ line is the last line of the header
+        if (/^\+\+\+ /) {
+            collecting_header = 0
+        }
+        next
+    }
+
+    /^@@ / {
+        # Flush previous hunk
+        if (in_hunk && hunk_content != "") {
+            write_hunk()
+        }
+        in_hunk = 1
+        hunk_content = $0 "\n"
+
+        # Extract @@ -old,len +new,len @@ into @-old,len+new,len
+        if (match($0, /@@ -[0-9,]+ \+[0-9,]+ @@/)) {
+            raw = substr($0, RSTART + 3, RLENGTH - 6)
+            gsub(/ \+/, "+", raw)
+            hunk_id = "@" raw
+        } else {
+            hunk_id = ""
+        }
+        next
+    }
+
+    in_hunk {
+        hunk_content = hunk_content $0 "\n"
+    }
+
+    function write_hunk() {
+        if (hunk_id in targets) {
+            printf "%s%s", diff_header, hunk_content > selected
+            printf "%s\n", hunk_id >> found_file
+        } else {
+            printf "%s%s", diff_header, hunk_content > remaining
+        }
+    }
+
+    END {
+        if (in_hunk && hunk_content != "") {
+            write_hunk()
+        }
+    }
+    ' <"$full_diff"
+
+    # Validate that all target IDs were found
+    # Compare just the @-... part against found_ids
+    not_found=""
+    for id in $targets; do
+        stripped_id=$(printf '%s\n' "$id" | sed 's/.*:@/@/')
+        if ! grep -qxF "$stripped_id" "$found_ids" 2>/dev/null; then
+            not_found="$not_found $id"
+        fi
+    done
+
+    # Collect unique files from patch files for restore operations
+    # Extract file paths from +++ lines in the diff
+    files=$(sed -n 's/^+++ b\///p' "$full_diff" 2>/dev/null | sort -u | tr '\n' ' ')
+
+    if [ -n "$not_found" ]; then
+        printf '%s\n' "Error: hunk(s) not found:$not_found" >&2
+        printf '%s\n' "  Use 'jj-hunks list' to see available hunk IDs." >&2
+        exit 1
+    fi
+
+    # Validate that remaining hunks exist (otherwise everything was selected)
+    if [ ! -s "$remaining_patch" ]; then
+        printf '%s\n' "Error: all hunks were selected — nothing would remain in parent." >&2
+        printf '%s\n' "  Use 'jj new' to create an empty change instead." >&2
+        exit 1
+    fi
+
+    # Step 3: Save the original description
+    original_desc=""
+    if command -v jj >/dev/null 2>&1; then
+        original_desc=$(jj log -r @ --no-graph -T 'description' 2>/dev/null || true)
+    fi
+
+    # Step 4: Restore @ to clean base for affected files
+    # shellcheck disable=SC2086
+    jj restore --from @- $files 2>/dev/null || true
+
+    # Step 5: Apply remaining hunks to @
+    if [ -s "$remaining_patch" ]; then
+        # Clean up the patch format — remove "---" separators and filter
+        # We need proper git-format diff, not our annotated format
+        awk '
+        /^---$/ {next}
+        /^diff --git/ {h=1; print; next}
+        h {print}
+        ' "$remaining_patch" | patch -p1 -V never 2>/dev/null || {
+            printf '%s\n' "Failed to apply remaining hunks." >&2
+            exit 1
+        }
+        # Clean up any .orig files left by patch
+        find . -name '*.orig' -delete 2>/dev/null || true
+    fi
+
+    # Step 6: Create empty child change
+    if [ -n "$message" ]; then
+        jj new -m "$message" 2>/dev/null
+    else
+        jj new 2>/dev/null
+    fi
+
+    # Step 7: Restore child to clean base and apply selected hunks
+    # shellcheck disable=SC2086
+    jj restore --from @-- $files 2>/dev/null || true
+
+    if [ -s "$selected_patch" ]; then
+        awk '
+        /^---$/ {next}
+        /^diff --git/ {h=1; print; next}
+        h {print}
+        ' "$selected_patch" | patch -p1 -V never 2>/dev/null || {
+            printf '%s\n' "Failed to apply selected hunks." >&2
+            exit 1
+        }
+        # Clean up any .orig files left by patch
+        find . -name '*.orig' -delete 2>/dev/null || true
+    fi
+
+    # Print summary
+    printf '%s\n' "Split complete:"
+    printf '%s\n' "  Parent (@-): kept remaining hunks"
+    printf '%s\n' "  Child (@):   extracted selected hunks"
+    if [ -n "$message" ]; then
+        printf '%s\n' "  Message:     $message"
+    fi
+}
+
+###############################################################################
+# Main
+###############################################################################
+if [ $# -eq 0 ] || [ "$1" = "-h" ]; then
+    usage
+fi
+
+command="$1"
+shift
+
+case "$command" in
+    list)
+        cmd_list "$@"
+        ;;
+    split)
+        cmd_split "$@"
+        ;;
+    *)
+        printf '%s\n' "Unknown command: $command" >&2
+        printf '%s\n' "Run 'jj-hunks -h' for usage." >&2
+        exit 1
+        ;;
+esac
