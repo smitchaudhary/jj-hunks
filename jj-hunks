@@ -42,6 +42,12 @@ usage_split() {
     printf '%s\n' ""
     printf '%s\n' "Options:"
     printf '%s\n' "  -m <msg>    Set the description for the new child change"
+    printf '%s\n' "  --edit      Write the working copy diff to a temp file and print its"
+    printf '%s\n' "              path. Edit the file (delete lines you do NOT want in the"
+    printf '%s\n' "              child change), then run 'jj-hunks split --apply <file>'."    printf '%s\n' "  --apply <file>"
+    printf '%s\n' "              Use <file> as the selected patch. The file must be a"
+    printf '%s\n' "              subset of the current working copy diff, as produced by"
+    printf '%s\n' "              'jj-hunks split --edit'."
     printf '%s\n' ""
     printf '%s\n' "Examples:"
     printf '%s\n' "  jj-hunks split 'hello.py:@-23,8+27,8'"
@@ -143,6 +149,8 @@ cmd_list() {
 cmd_split() {
     message=""
     targets=""
+    apply_file=""
+    edit_mode=0
 
     # Parse options and hunk IDs
     while [ $# -gt 0 ]; do
@@ -153,6 +161,15 @@ cmd_split() {
             -m)
                 shift
                 message="$1"
+                shift
+                ;;
+            --edit)
+                edit_mode=1
+                shift
+                ;;
+            --apply)
+                shift
+                apply_file="$1"
                 shift
                 ;;
             -*)
@@ -170,8 +187,37 @@ cmd_split() {
     # Trim leading space
     targets="${targets# }"
 
-    if [ -z "$targets" ]; then
-        printf '%s\n' "Error: no hunk IDs provided" >&2
+    if [ "$edit_mode" -eq 1 ]; then
+        if [ -n "$apply_file" ] || [ -n "$targets" ]; then
+            printf '%s\n' "Error: --edit cannot be combined with --apply or hunk IDs" >&2
+            exit 1
+        fi
+        # Intentionally no cleanup trap here: the file must persist for the
+        # follow-up --apply run.
+        edit_file="${TMPDIR:-/tmp}/jj-hunks-edit.$$"
+        if ! jj diff --git >"$edit_file" 2>/dev/null; then
+            printf '%s\n' "jj diff failed — are there any changes?" >&2
+            exit 1
+        fi
+        if [ ! -s "$edit_file" ]; then
+            printf '%s\n' "No changes in the working change." >&2
+            exit 1
+        fi
+        printf '%s\n' "Working copy diff written to: $edit_file"
+        printf '%s\n' "Edit the file: delete lines you do NOT want in the child change."
+        printf '%s\n' "  (Stale @@ header counts after deletion are fine —"
+        printf '%s\n' "   git apply --recount fixes them on application.)"
+        printf '%s\n' "Then run:"
+        if [ -n "$message" ]; then
+            printf '%s\n' "  jj-hunks split --apply '$edit_file' -m '$message'"
+        else
+            printf '%s\n' "  jj-hunks split --apply '$edit_file'"
+        fi
+        exit 0
+    fi
+
+    if [ -z "$targets" ] && [ -z "$apply_file" ]; then
+        printf '%s\n' "Error: no hunk IDs, --edit, or --apply provided" >&2
         usage_split >&2
         exit 1
     fi
@@ -195,9 +241,174 @@ cmd_split() {
         exit 1
     fi
 
-    # Step 2: Parse the diff and split into selected and remaining patches
-    # Build a list of target IDs (just the @-... part) for awk matching
-    printf '%s\n' "$targets" | sed 's/.*:@/@/' | tr ' ' '\n' > "$tmp"
+    # Step 2: Determine the selected patch
+    if [ -n "$apply_file" ]; then
+        if [ -n "$targets" ]; then
+            printf '%s\n' "Error: cannot combine --apply with hunk IDs" >&2
+            exit 1
+        fi
+        if [ ! -f "$apply_file" ] || [ ! -s "$apply_file" ]; then
+            printf '%s\n' "Error: patch file not found or empty: $apply_file" >&2
+            exit 1
+        fi
+        if ! grep -q '^@@ ' "$apply_file"; then
+            printf '%s\n' "Error: patch file contains no hunks: $apply_file" >&2
+            exit 1
+        fi
+        selected_patch="$apply_file"
+
+        # Compute remaining = full diff minus the selected lines. The patch
+        # file must be a strict subsequence of the full diff (the --edit
+        # workflow guarantees this by construction). Matching is hunk-aware:
+        # context lines always stay in the remaining patch (both patches need
+        # them to locate), and only matched change lines are removed from it.
+        if ! awk -v apply_file="$apply_file" -v remaining="$remaining_patch" '
+        BEGIN {
+            n = 0
+            while ((getline line < apply_file) > 0) {
+                lines[n++] = line
+            }
+            close(apply_file)
+            ai = 0
+            matched_total = 0
+            in_hunk = 0
+            hunk_active = 0
+            hunk_total = 0
+            file_hdr = ""
+            hunk_hdr = ""
+            body_count = 0
+        }
+        function flush_hunk(    i, prev_was_matched_add) {
+            if (in_hunk && hunk_unmatched > 0) {
+                # emit file header + hunk header + body lines in order.
+                # Kept: all context lines, all removed lines (needed for
+                # old-side contiguity), unmatched added lines.
+                # Skipped: matched added lines.
+                printf "%s%s", file_hdr, hunk_hdr > remaining
+                prev_was_matched_add = 0
+                for (i = 0; i < body_count; i++) {
+                    if (body_kind[i] == "add") {
+                        if (body_matched[i]) {
+                            prev_was_matched_add = 1
+                            continue
+                        }
+                        prev_was_matched_add = 0
+                    } else if (body_kind[i] == "bs") {
+                        # "\ No newline" follows its change line; drop it if
+                        # that change was a matched addition
+                        if (prev_was_matched_add) continue
+                    } else {
+                        prev_was_matched_add = 0
+                    }
+                    printf "%s\n", body[i] > remaining
+                }
+            }
+            # fully selected (no unmatched changes): emit nothing
+            in_hunk = 0
+            hunk_active = 0
+            hunk_total = 0
+            hunk_unmatched = 0
+            hunk_hdr = ""
+            body_count = 0
+        }
+        /^diff --git/ {
+            flush_hunk()
+            file_hdr = $0 "\n"
+            if (ai < n && lines[ai] == $0) { ai++; matched_total++ }
+            next
+        }
+        /^index / {
+            file_hdr = file_hdr $0 "\n"
+            if (ai < n && lines[ai] == $0) { ai++; matched_total++ }
+            next
+        }
+        /^--- / {
+            file_hdr = file_hdr $0 "\n"
+            if (ai < n && lines[ai] == $0) { ai++; matched_total++ }
+            next
+        }
+        /^\+\+\+ / {
+            file_hdr = file_hdr $0 "\n"
+            if (ai < n && lines[ai] == $0) { ai++; matched_total++ }
+            next
+        }
+        /^@@ / {
+            flush_hunk()
+            in_hunk = 1
+            hunk_hdr = $0 "\n"
+            if (ai < n && lines[ai] ~ /^@@ /) {
+                ai++
+                matched_total++
+                hunk_active = 1
+            }
+            next
+        }
+        {
+            if (in_hunk) {
+                c = substr($0, 1, 1)
+                if (c == "+" || c == "-" || c == "\\") {
+                    if (c == "\\") {
+                        # "\ No newline at end of file" follows its change
+                        # line; store it and let flush_hunk decide
+                        body_kind[body_count] = "bs"
+                        body_matched[body_count] = 0
+                        body[body_count++] = $0
+                        if (hunk_active && ai < n && $0 == lines[ai]) {
+                            ai++
+                            matched_total++
+                        }
+                        next
+                    }
+                    hunk_total++
+                    body_kind[body_count] = (c == "+") ? "add" : "rem"
+                    if (hunk_active && ai < n && $0 == lines[ai]) {
+                        ai++
+                        matched_total++
+                        body_matched[body_count] = 1
+                        body[body_count++] = $0
+                        next
+                    }
+                    hunk_unmatched++
+                    body_matched[body_count] = 0
+                    body[body_count++] = $0
+                    next
+                }
+                # context line: always kept; consume from apply if present
+                body_kind[body_count] = "ctx"
+                body_matched[body_count] = 0
+                body[body_count++] = $0
+                if (hunk_active && ai < n && $0 == lines[ai]) {
+                    ai++
+                    matched_total++
+                }
+            } else {
+                print > remaining
+            }
+        }
+        END {
+            flush_hunk()
+            if (ai < n) {
+                print "Error: patch file is not a subset of the working copy diff." > "/dev/stderr"
+                print "  Every line of the patch must appear in the current diff, in order." > "/dev/stderr"
+                exit 1
+            }
+            if (matched_total == 0) {
+                print "Error: patch file matches no lines of the working copy diff." > "/dev/stderr"
+                exit 1
+            }
+        }
+        ' <"$full_diff"; then
+            exit 1
+        fi
+
+        if ! grep -q '^@@ ' "$remaining_patch"; then
+            printf '%s\n' "Error: all hunks selected — nothing would remain in parent." >&2
+            printf '%s\n' "  Use 'jj new' to create an empty change instead." >&2
+            exit 1
+        fi
+    else
+        # Build a list of target IDs (full file:@-... form) for awk matching
+        printf '%s\n' "$targets" | tr ' ' '\n' > "$tmp"
 
     # Use awk to split the full diff into two patch files
     # For each file in the diff, we track its diff header and route each hunk
@@ -239,8 +450,16 @@ cmd_split() {
 
     collecting_header {
         diff_header = diff_header $0 "\n"
+        # Track the old path for deleted files (+++ may be /dev/null)
+        if (/^--- /) {
+            oldfile = substr($0, 5)
+            sub(/^a\//, "", oldfile)
+        }
         # The +++ line is the last line of the header
         if (/^\+\+\+ /) {
+            file = substr($0, 5)
+            if (file == "/dev/null") file = oldfile
+            sub(/^b\//, "", file)
             collecting_header = 0
         }
         next
@@ -270,9 +489,9 @@ cmd_split() {
     }
 
     function write_hunk() {
-        if (hunk_id in targets) {
+        if ((file ":" hunk_id) in targets) {
             printf "%s%s", diff_header, hunk_content > selected
-            printf "%s\n", hunk_id >> found_file
+            printf "%s\n", file ":" hunk_id >> found_file
         } else {
             printf "%s%s", diff_header, hunk_content > remaining
         }
@@ -286,18 +505,17 @@ cmd_split() {
     ' <"$full_diff"
 
     # Validate that all target IDs were found
-    # Compare just the @-... part against found_ids
     not_found=""
     for id in $targets; do
-        stripped_id=$(printf '%s\n' "$id" | sed 's/.*:@/@/')
-        if ! grep -qxF "$stripped_id" "$found_ids" 2>/dev/null; then
+        if ! grep -qxF "$id" "$found_ids" 2>/dev/null; then
             not_found="$not_found $id"
         fi
     done
 
     # Collect unique files from patch files for restore operations
-    # Extract file paths from +++ lines in the diff
-    files=$(sed -n 's/^+++ b\///p' "$full_diff" 2>/dev/null | sort -u | tr '\n' ' ')
+    # Extract file paths from --- a/ and +++ b/ lines (union covers deleted
+    # and new files; the /dev/null lines are excluded by the patterns)
+    files=$(sed -n -e 's/^+++ b\///p' -e 's/^--- a\///p' "$full_diff" 2>/dev/null | sort -u | tr '\n' ' ')
 
     if [ -n "$not_found" ]; then
         printf '%s\n' "Error: hunk(s) not found:$not_found" >&2
@@ -310,6 +528,7 @@ cmd_split() {
         printf '%s\n' "Error: all hunks were selected — nothing would remain in parent." >&2
         printf '%s\n' "  Use 'jj new' to create an empty change instead." >&2
         exit 1
+    fi
     fi
 
     # Step 3: Save the original description
@@ -324,18 +543,15 @@ cmd_split() {
 
     # Step 5: Apply remaining hunks to @
     if [ -s "$remaining_patch" ]; then
-        # Clean up the patch format — remove "---" separators and filter
-        # We need proper git-format diff, not our annotated format
-        awk '
-        /^---$/ {next}
-        /^diff --git/ {h=1; print; next}
-        h {print}
-        ' "$remaining_patch" | patch -p1 -V never 2>/dev/null || {
+        # git apply --recount tolerates stale hunk header counts
+        if ! git apply --check --recount "$remaining_patch" 2>/dev/null; then
+            printf '%s\n' "Failed to apply remaining hunks (git apply --check)." >&2
+            exit 1
+        fi
+        if ! git apply --recount "$remaining_patch" 2>/dev/null; then
             printf '%s\n' "Failed to apply remaining hunks." >&2
             exit 1
-        }
-        # Clean up any .orig files left by patch
-        find . -name '*.orig' -delete 2>/dev/null || true
+        fi
     fi
 
     # Step 6: Create empty child change
@@ -350,16 +566,14 @@ cmd_split() {
     jj restore --from @-- $files 2>/dev/null || true
 
     if [ -s "$selected_patch" ]; then
-        awk '
-        /^---$/ {next}
-        /^diff --git/ {h=1; print; next}
-        h {print}
-        ' "$selected_patch" | patch -p1 -V never 2>/dev/null || {
+        if ! git apply --check --recount "$selected_patch" 2>/dev/null; then
+            printf '%s\n' "Failed to apply selected hunks (git apply --check)." >&2
+            exit 1
+        fi
+        if ! git apply --recount "$selected_patch" 2>/dev/null; then
             printf '%s\n' "Failed to apply selected hunks." >&2
             exit 1
-        }
-        # Clean up any .orig files left by patch
-        find . -name '*.orig' -delete 2>/dev/null || true
+        fi
     fi
 
     # Print summary
